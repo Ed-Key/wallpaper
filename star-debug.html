@@ -118,6 +118,11 @@
           <input type="range" id="sl-thresh" min="0" max="100" value="50" oninput="onSlider()">
           <span class="slider-value" id="sv-thresh">0.50</span>
         </div>
+        <div class="slider-row">
+          <span class="slider-label">Mask Padding</span>
+          <input type="range" id="sl-pad" min="0" max="15" value="0" oninput="onPadding()">
+          <span class="slider-value" id="sv-pad">0</span>
+        </div>
       </div>
 
       <!-- Magnifier -->
@@ -213,7 +218,8 @@ let cleanCtx = null;
 // Web Worker
 let worker = null;
 let workerReady = false;
-let detectPending = false;
+let detecting = false;       // true while worker is running a detect pass
+let detectPending = false;   // true if a new detect was requested during a run
 
 // ============================================================
 // SLIDER HELPERS
@@ -225,6 +231,7 @@ function getParams() {
     minCon: parseInt(document.getElementById('sl-con').value) / 100,
     radius: parseInt(document.getElementById('sl-rad').value),
     threshold: parseInt(document.getElementById('sl-thresh').value) / 100,
+    padding: parseInt(document.getElementById('sl-pad').value),
   };
 }
 
@@ -235,6 +242,7 @@ function updateSliderLabels() {
   document.getElementById('sv-con').textContent = p.minCon.toFixed(2);
   document.getElementById('sv-rad').textContent = p.radius;
   document.getElementById('sv-thresh').textContent = p.threshold.toFixed(2);
+  document.getElementById('sv-pad').textContent = p.padding;
 }
 
 let sliderTimer = null;
@@ -242,6 +250,15 @@ function onSlider() {
   updateSliderLabels();
   clearTimeout(sliderTimer);
   sliderTimer = setTimeout(() => requestDetection(), 100);
+}
+
+// Padding doesn't need a full re-detect — just re-dilate and rebuild overlays
+let lastDetectResult = null;
+function onPadding() {
+  document.getElementById('sv-pad').textContent = document.getElementById('sl-pad').value;
+  if (lastDetectResult) {
+    applyPaddingAndBuild(lastDetectResult);
+  }
 }
 
 // ============================================================
@@ -481,14 +498,20 @@ function initWorker() {
       document.getElementById('status-progress').textContent = 'Analyzing... ' + pct + '%';
     }
     if (e.data.type === 'result') {
-      starnessMap = e.data.starness;
-      document.getElementById('star-count').textContent = e.data.starCount + ' stars detected';
+      detecting = false;
+      // Store raw result so padding can be re-applied without re-detecting
+      lastDetectResult = {
+        starness: e.data.starness,
+        cleanR: e.data.cleanR,
+        cleanG: e.data.cleanG,
+        cleanB: e.data.cleanB,
+        starCount: e.data.starCount,
+        threshold: e.data.threshold,
+      };
       document.getElementById('progress-fill').style.width = '100%';
       document.getElementById('status-progress').textContent = 'Done';
-      buildOverlays(e.data);
-      dirty = true;
-      renderLoop();
-      // If another detection was requested while this one was running
+      applyPaddingAndBuild(lastDetectResult);
+      // If a slider changed while this was running, run ONE more detection
       if (detectPending) {
         detectPending = false;
         requestDetection();
@@ -508,24 +531,92 @@ function initWorker() {
 
 function requestDetection() {
   if (!workerReady) { detectPending = true; return; }
+  // If already running, just mark pending — don't queue another message
+  if (detecting) { detectPending = true; return; }
+  detecting = true;
   document.getElementById('progress-fill').style.width = '0%';
   document.getElementById('status-progress').textContent = 'Analyzing...';
   worker.postMessage({ type: 'detect', params: getParams() });
 }
 
 // ============================================================
+// MASK DILATION (padding)
+// ============================================================
+function dilateMask(starness, threshold, padding) {
+  // Create a binary mask: 1 = star, 0 = not
+  const N = imgW * imgH;
+  const mask = new Uint8Array(N);
+  for (let i = 0; i < N; i++) {
+    mask[i] = (starness[i] / 255) >= threshold ? 1 : 0;
+  }
+
+  if (padding <= 0) return mask;
+
+  // Dilate: for each star pixel, mark all pixels within `padding` distance
+  const dilated = new Uint8Array(N);
+  const pad = padding;
+
+  for (let y = 0; y < imgH; y++) {
+    for (let x = 0; x < imgW; x++) {
+      const i = y * imgW + x;
+      if (mask[i] === 0) continue;
+      // This pixel is a star — expand in all directions
+      const y0 = Math.max(0, y - pad);
+      const y1 = Math.min(imgH - 1, y + pad);
+      const x0 = Math.max(0, x - pad);
+      const x1 = Math.min(imgW - 1, x + pad);
+      for (let py = y0; py <= y1; py++) {
+        for (let px = x0; px <= x1; px++) {
+          // Circular dilation (not square)
+          const dx = px - x, dy = py - y;
+          if (dx * dx + dy * dy <= pad * pad) {
+            dilated[py * imgW + px] = 1;
+          }
+        }
+      }
+    }
+  }
+  return dilated;
+}
+
+// ============================================================
+// APPLY PADDING + BUILD OVERLAYS
+// ============================================================
+function applyPaddingAndBuild(data) {
+  const { starness, threshold } = data;
+  const padding = parseInt(document.getElementById('sl-pad').value);
+
+  // Dilate the mask
+  const mask = dilateMask(starness, threshold, padding);
+
+  // Count stars after dilation
+  let starCount = 0;
+  for (let i = 0; i < mask.length; i++) {
+    if (mask[i]) starCount++;
+  }
+  document.getElementById('star-count').textContent = starCount + ' pixels masked';
+
+  // Update starnessMap for hover inspector
+  starnessMap = starness;
+
+  buildOverlays(data, mask);
+  dirty = true;
+  renderLoop();
+}
+
+// ============================================================
 // BUILD OVERLAY CANVASES
 // ============================================================
-function buildOverlays(data) {
-  const { starness, cleanR, cleanG, cleanB, threshold } = data;
+function buildOverlays(data, mask) {
+  const { starness, threshold } = data;
   const N = imgW * imgH;
+  const sampleRadius = parseInt(document.getElementById('sl-rad').value);
 
   // Star mask overlay
   const maskData = overlayCtx.createImageData(imgW, imgH);
   const md = maskData.data;
 
-  // Heatmap overlay — we'll reuse maskData per mode, but store both
-  // Actually build separate ImageData for mask and heatmap
+  // Heatmap overlay
   const heatData = new ImageData(imgW, imgH);
   const hd = heatData.data;
 
@@ -534,8 +625,8 @@ function buildOverlays(data) {
     const s01 = s / 255;
     const idx = i * 4;
 
-    // Mask: magenta on detected pixels
-    if (s01 >= threshold) {
+    // Mask: magenta on dilated mask pixels
+    if (mask[i]) {
       md[idx] = 255; md[idx + 1] = 0; md[idx + 2] = 200; md[idx + 3] = 120;
     } else {
       md[idx + 3] = 0;
@@ -570,16 +661,38 @@ function buildOverlays(data) {
   }
   window._heatCanvas.getContext('2d').putImageData(heatData, 0, 0);
 
-  // Clean preview: copy source, replace star pixels
+  // Clean preview: copy source, replace masked pixels with ring-average
   cleanCtx.drawImage(sourceCanvas, 0, 0);
   const cleanImgData = cleanCtx.getImageData(0, 0, imgW, imgH);
   const cd = cleanImgData.data;
+  const r = sampleRadius;
+  const innerR = Math.max(1, Math.floor(r * 0.3));
+
   for (let i = 0; i < N; i++) {
-    if ((starness[i] / 255) >= threshold) {
-      const idx = i * 4;
-      cd[idx] = cleanR[i];
-      cd[idx + 1] = cleanG[i];
-      cd[idx + 2] = cleanB[i];
+    if (!mask[i]) continue;
+    const x = i % imgW;
+    const y = (i - x) / imgW;
+
+    // Compute ring-average RGB from non-masked neighbors
+    let sumR = 0, sumG = 0, sumB = 0, cnt = 0;
+    const outerR = r + parseInt(document.getElementById('sl-pad').value);
+    for (let dy = -outerR; dy <= outerR; dy++) {
+      for (let dx = -outerR; dx <= outerR; dx++) {
+        const px = x + dx, py = y + dy;
+        if (px < 0 || px >= imgW || py < 0 || py >= imgH) continue;
+        const ni = py * imgW + px;
+        if (mask[ni]) continue; // skip masked pixels for cleaner estimate
+        sumR += pixels[ni * 4];
+        sumG += pixels[ni * 4 + 1];
+        sumB += pixels[ni * 4 + 2];
+        cnt++;
+      }
+    }
+    const idx = i * 4;
+    if (cnt > 0) {
+      cd[idx] = Math.round(sumR / cnt);
+      cd[idx + 1] = Math.round(sumG / cnt);
+      cd[idx + 2] = Math.round(sumB / cnt);
     }
   }
   cleanCtx.putImageData(cleanImgData, 0, 0);
@@ -796,6 +909,7 @@ function exportParams() {
     minLocalContrast: p.minCon,
     sampleRadius: p.radius,
     scoreThreshold: p.threshold,
+    maskPadding: p.padding,
   }, null, 2);
   navigator.clipboard.writeText(json).then(() => {
     const btn = document.getElementById('export-btn');

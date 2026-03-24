@@ -14,6 +14,233 @@
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script>
+// ============================================================
+// STAR DETECTION PARAMS (tuned via star-debug.html)
+// ============================================================
+const STAR_PARAMS = {
+  minLuminance: 0.52,
+  maxSaturation: 0.63,
+  minLocalContrast: 0.03,
+  sampleRadius: 20,
+  scoreThreshold: 0.35,
+  maskPadding: 10,
+};
+
+// ============================================================
+// HELPERS
+// ============================================================
+function smoothstep(edge0, edge1, x) {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+// ============================================================
+// STAR DETECTION → BINARY MASK
+// ============================================================
+function detectStarMask(img) {
+  const W = img.width, H = img.height, N = W * H;
+  const canvas = document.createElement('canvas');
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, 0, 0);
+  const imageData = ctx.getImageData(0, 0, W, H);
+  const px = imageData.data;
+
+  const { minLuminance, maxSaturation, minLocalContrast, sampleRadius, scoreThreshold, maskPadding } = STAR_PARAMS;
+  const r = sampleRadius;
+
+  // Luminance + saturation maps
+  const lumMap = new Float32Array(N);
+  const satMap = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const idx = i * 4;
+    const rr = px[idx] / 255, gg = px[idx + 1] / 255, bb = px[idx + 2] / 255;
+    lumMap[i] = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb;
+    const maxC = Math.max(rr, gg, bb), minC = Math.min(rr, gg, bb);
+    satMap[i] = maxC > 0 ? (maxC - minC) / maxC : 0;
+  }
+
+  // Integral image
+  const integral = new Float64Array(N);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      integral[i] = lumMap[i]
+        + (x > 0 ? integral[i - 1] : 0)
+        + (y > 0 ? integral[i - W] : 0)
+        - (x > 0 && y > 0 ? integral[i - W - 1] : 0);
+    }
+  }
+
+  function boxSum(x0, y0, x1, y1) {
+    let s = integral[y1 * W + x1];
+    if (x0 > 0) s -= integral[y1 * W + x0 - 1];
+    if (y0 > 0) s -= integral[(y0 - 1) * W + x1];
+    if (x0 > 0 && y0 > 0) s += integral[(y0 - 1) * W + x0 - 1];
+    return s;
+  }
+
+  // Detect
+  const rawMask = new Uint8Array(N);
+  const innerR = Math.max(1, Math.floor(r * 0.3));
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      const lum = lumMap[i];
+      const lumScore = smoothstep(minLuminance, minLuminance + 0.2, lum);
+      if (lumScore < 0.01) continue;
+      const satScore = 1.0 - smoothstep(0.0, maxSaturation, satMap[i]);
+      if (satScore < 0.01) continue;
+      const ox0 = Math.max(0, x - r), oy0 = Math.max(0, y - r);
+      const ox1 = Math.min(W - 1, x + r), oy1 = Math.min(H - 1, y + r);
+      const ix0 = Math.max(0, x - innerR), iy0 = Math.max(0, y - innerR);
+      const ix1 = Math.min(W - 1, x + innerR), iy1 = Math.min(H - 1, y + innerR);
+      const outerSum = boxSum(ox0, oy0, ox1, oy1);
+      const innerSum = boxSum(ix0, iy0, ix1, iy1);
+      const outerArea = (ox1 - ox0 + 1) * (oy1 - oy0 + 1);
+      const innerArea = (ix1 - ix0 + 1) * (iy1 - iy0 + 1);
+      const ringAvg = (outerArea - innerArea) > 0 ? (outerSum - innerSum) / (outerArea - innerArea) : lum;
+      const conScore = smoothstep(minLocalContrast, minLocalContrast + 0.1, lum - ringAvg);
+      if (lumScore * satScore * conScore >= scoreThreshold) rawMask[i] = 1;
+    }
+  }
+
+  // Dilate
+  const mask = new Uint8Array(N);
+  const pad = maskPadding;
+  if (pad === 0) {
+    mask.set(rawMask);
+  } else {
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if (!rawMask[y * W + x]) continue;
+        const y0 = Math.max(0, y - pad), y1 = Math.min(H - 1, y + pad);
+        const x0 = Math.max(0, x - pad), x1 = Math.min(W - 1, x + pad);
+        for (let py = y0; py <= y1; py++) {
+          for (let px2 = x0; px2 <= x1; px2++) {
+            const dx = px2 - x, dy = py - y;
+            if (dx * dx + dy * dy <= pad * pad) mask[py * W + px2] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  return { mask, px, W, H };
+}
+
+// ============================================================
+// CONNECTED-COMPONENT LABELING (BFS flood fill)
+// Assigns each star blob a unique random phase + speed,
+// encoded into a texture: R=phase, G=speed, B=starness
+// ============================================================
+function buildStarDataTexture(mask, W, H) {
+  const N = W * H;
+  const canvas = document.createElement('canvas');
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  const imgData = ctx.createImageData(W, H);
+  const data = imgData.data;
+
+  // Fill alpha to 255
+  for (let i = 0; i < N; i++) data[i * 4 + 3] = 255;
+
+  const visited = new Uint8Array(N);
+  const queue = [];
+  let starCount = 0;
+
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      if (!mask[i] || visited[i]) continue;
+
+      // New star blob — assign unique random phase and speed
+      starCount++;
+      const phase = Math.floor(Math.random() * 256);  // 0-255 → maps to 0-2π in shader
+      const speed = Math.floor(Math.random() * 256);  // 0-255 → maps to speed range in shader
+
+      // BFS
+      queue.length = 0;
+      queue.push(i);
+      visited[i] = 1;
+      let head = 0;
+
+      while (head < queue.length) {
+        const ci = queue[head++];
+        const cx = ci % W;
+        const cy = (ci - cx) / W;
+
+        // Write star data
+        const oi = ci * 4;
+        data[oi] = phase;      // R = phase
+        data[oi + 1] = speed;  // G = speed
+        data[oi + 2] = 255;    // B = starness (is a star)
+
+        // 8-connected neighbors
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = cx + dx, ny = cy + dy;
+            if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+            const ni = ny * W + nx;
+            if (!mask[ni] || visited[ni]) continue;
+            visited[ni] = 1;
+            queue.push(ni);
+          }
+        }
+      }
+    }
+  }
+
+  console.log('[Sky] Connected components:', starCount, 'individual stars found');
+  ctx.putImageData(imgData, 0, 0);
+  return canvas;
+}
+
+// ============================================================
+// BUILD CLEAN SKY (stars replaced with background color)
+// ============================================================
+function buildCleanSky(mask, px, W, H) {
+  const N = W * H;
+  const canvas = document.createElement('canvas');
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  const imgData = ctx.createImageData(W, H);
+  const cd = imgData.data;
+
+  // Copy original pixels
+  for (let i = 0; i < px.length; i++) cd[i] = px[i];
+
+  // Replace masked pixels with ring-average from non-masked neighbors
+  const outerR = STAR_PARAMS.sampleRadius + STAR_PARAMS.maskPadding;
+  for (let i = 0; i < N; i++) {
+    if (!mask[i]) continue;
+    const x = i % W, y = (i - x) / W;
+    let sumR = 0, sumG = 0, sumB = 0, cnt = 0;
+    for (let dy = -outerR; dy <= outerR; dy++) {
+      for (let dx = -outerR; dx <= outerR; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+        const ni = ny * W + nx;
+        if (mask[ni]) continue; // skip star pixels
+        sumR += px[ni * 4]; sumG += px[ni * 4 + 1]; sumB += px[ni * 4 + 2];
+        cnt++;
+      }
+    }
+    if (cnt > 0) {
+      cd[i * 4] = Math.round(sumR / cnt);
+      cd[i * 4 + 1] = Math.round(sumG / cnt);
+      cd[i * 4 + 2] = Math.round(sumB / cnt);
+    }
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+  return canvas;
+}
+
+// ============================================================
+// MAIN
+// ============================================================
 function main() {
   const renderer = new THREE.WebGLRenderer({ antialias: false });
   renderer.setSize(window.innerWidth, window.innerHeight);
@@ -23,24 +250,26 @@ function main() {
   const scene = new THREE.Scene();
   const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
-  const loader = new THREE.TextureLoader();
-  let loaded = 0;
-  let skyTexture, chanceTexture;
-
-  function onLoad() {
-    loaded++;
-    if (loaded < 2) return;
+  const skyImg = new Image();
+  skyImg.onload = () => {
+    const skyTexture = new THREE.Texture(skyImg);
+    skyTexture.minFilter = THREE.LinearFilter;
+    skyTexture.magFilter = THREE.LinearFilter;
+    skyTexture.needsUpdate = true;
 
     const screenAspect = window.innerWidth / window.innerHeight;
-    const skyAspect = skyTexture.image.width / skyTexture.image.height;
+    const skyAspect = skyImg.width / skyImg.height;
 
-    // --- Background: sky image, fill screen (cover mode) ---
     const skyGeo = new THREE.PlaneGeometry(2, 2);
     const skyMat = new THREE.ShaderMaterial({
       uniforms: {
         uSky: { value: skyTexture },
+        uSkyClean: { value: skyTexture },
+        uStarData: { value: null },        // R=phase, G=speed, B=starness
+        uTime: { value: 0.0 },
         uScreenAspect: { value: screenAspect },
         uImageAspect: { value: skyAspect },
+        uTwinkleActive: { value: 0.0 },
       },
       vertexShader: `
         varying vec2 vUv;
@@ -51,12 +280,16 @@ function main() {
       `,
       fragmentShader: `
         uniform sampler2D uSky;
+        uniform sampler2D uSkyClean;
+        uniform sampler2D uStarData;
+        uniform float uTime;
         uniform float uScreenAspect;
         uniform float uImageAspect;
+        uniform float uTwinkleActive;
         varying vec2 vUv;
 
         void main() {
-          // Cover mode: fill screen, minimal crop
+          // Cover mode
           vec2 uv = vUv;
           if (uScreenAspect > uImageAspect) {
             float scale = uImageAspect / uScreenAspect;
@@ -66,7 +299,33 @@ function main() {
             uv.x = uv.x * scale + (1.0 - scale) * 0.5;
           }
 
-          gl_FragColor = texture2D(uSky, uv);
+          vec4 original = texture2D(uSky, uv);
+
+          if (uTwinkleActive < 0.5) {
+            gl_FragColor = original;
+            return;
+          }
+
+          // Read per-star data (phase, speed, starness)
+          vec4 sd = texture2D(uStarData, uv);
+          float starness = sd.b;   // 0.0 or 1.0
+
+          // Not a star — show original, skip the rest
+          if (starness < 0.5) {
+            gl_FragColor = original;
+            return;
+          }
+
+          // Star pixel — phase and speed are baked per-blob
+          // Every pixel in the same star reads the same phase/speed
+          float phase = sd.r * 6.2831;            // 0-1 → 0-2π
+          float speed = 0.5 + sd.g * 1.5;         // 0-1 → 0.5-2.0 rad/s
+
+          float wave = sin(uTime * speed + phase);
+          float twinkle = smoothstep(-0.3, 0.3, wave);
+
+          vec4 clean = texture2D(uSkyClean, uv);
+          gl_FragColor = mix(clean, original, twinkle);
         }
       `,
       depthWrite: false,
@@ -76,48 +335,78 @@ function main() {
     skyMesh.renderOrder = 0;
     scene.add(skyMesh);
 
-    // --- Foreground: Chance cutout ---
-    const chanceAspect = chanceTexture.image.width / chanceTexture.image.height;
-    const chanceHeight = 1.7;
-    const chanceWidth = chanceHeight * chanceAspect / screenAspect;
+    // Foreground: Chance cutout
+    const loader = new THREE.TextureLoader();
+    const chanceTexture = loader.load('chance-cutout.png', () => {
+      const chanceAspect = chanceTexture.image.width / chanceTexture.image.height;
+      const chanceHeight = 1.7;
+      const chanceWidth = chanceHeight * chanceAspect / screenAspect;
 
-    const chanceGeo = new THREE.PlaneGeometry(chanceWidth, chanceHeight);
-    const chanceMat = new THREE.MeshBasicMaterial({
-      map: chanceTexture,
-      transparent: true,
-      depthWrite: false,
-      depthTest: false,
-    });
-    const chanceMesh = new THREE.Mesh(chanceGeo, chanceMat);
-    chanceMesh.position.set(0, -1.0 + chanceHeight * 0.5, 0);
-    chanceMesh.renderOrder = 1;
-    scene.add(chanceMesh);
+      const chanceGeo = new THREE.PlaneGeometry(chanceWidth, chanceHeight);
+      const chanceMat = new THREE.MeshBasicMaterial({
+        map: chanceTexture,
+        transparent: true,
+        depthWrite: false,
+        depthTest: false,
+      });
+      const chanceMesh = new THREE.Mesh(chanceGeo, chanceMat);
+      chanceMesh.position.set(0, -1.0 + chanceHeight * 0.5, 0);
+      chanceMesh.renderOrder = 1;
+      scene.add(chanceMesh);
 
-    // --- Render once (static for now — animation loop will be added with clouds) ---
-    renderer.render(scene, camera);
-
-    // --- Resize ---
-    window.addEventListener('resize', () => {
-      const newAspect = window.innerWidth / window.innerHeight;
-      renderer.setSize(window.innerWidth, window.innerHeight);
-      skyMat.uniforms.uScreenAspect.value = newAspect;
-
-      const newChanceWidth = chanceHeight * chanceAspect / newAspect;
-      chanceMesh.geometry.dispose();
-      chanceMesh.geometry = new THREE.PlaneGeometry(newChanceWidth, chanceHeight);
+      // Render static frame immediately
       renderer.render(scene, camera);
+      console.log('[Sky] Static sky loaded. Computing star detection...');
+
+      // Star detection (deferred so page renders first)
+      setTimeout(() => {
+        // Step 1: Detect star mask
+        const { mask, px, W, H } = detectStarMask(skyImg);
+
+        // Step 2: Connected-component labeling → per-star phase/speed texture
+        const starDataCanvas = buildStarDataTexture(mask, W, H);
+        const starDataTexture = new THREE.Texture(starDataCanvas);
+        starDataTexture.minFilter = THREE.NearestFilter;  // CRITICAL: no interpolation
+        starDataTexture.magFilter = THREE.NearestFilter;  // categorical data, not visual
+        starDataTexture.needsUpdate = true;
+
+        // Step 3: Build clean sky (stars removed)
+        const cleanSkyCanvas = buildCleanSky(mask, px, W, H);
+        const cleanTexture = new THREE.Texture(cleanSkyCanvas);
+        cleanTexture.minFilter = THREE.LinearFilter;
+        cleanTexture.magFilter = THREE.LinearFilter;
+        cleanTexture.needsUpdate = true;
+
+        // Activate twinkle
+        skyMat.uniforms.uSkyClean.value = cleanTexture;
+        skyMat.uniforms.uStarData.value = starDataTexture;
+        skyMat.uniforms.uTwinkleActive.value = 1.0;
+
+        console.log('[Sky] Twinkle active!');
+
+        // Animation loop
+        function animate(timestamp) {
+          requestAnimationFrame(animate);
+          skyMat.uniforms.uTime.value = timestamp * 0.001;
+          renderer.render(scene, camera);
+        }
+        requestAnimationFrame(animate);
+      }, 50);
+
+      // Resize
+      window.addEventListener('resize', () => {
+        const newAspect = window.innerWidth / window.innerHeight;
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        skyMat.uniforms.uScreenAspect.value = newAspect;
+        const newChanceWidth = chanceHeight * chanceAspect / newAspect;
+        chanceMesh.geometry.dispose();
+        chanceMesh.geometry = new THREE.PlaneGeometry(newChanceWidth, chanceHeight);
+      });
     });
-
-    console.log('[Sky] Static sky loaded.');
-  }
-
-  skyTexture = loader.load('sky-panorama.jpg', onLoad, undefined, (e) => console.error('Sky load failed:', e));
-  skyTexture.minFilter = THREE.LinearFilter;
-  skyTexture.magFilter = THREE.LinearFilter;
-
-  chanceTexture = loader.load('chance-cutout.png', onLoad, undefined, (e) => console.error('Chance load failed:', e));
-  chanceTexture.minFilter = THREE.LinearFilter;
-  chanceTexture.magFilter = THREE.LinearFilter;
+    chanceTexture.minFilter = THREE.LinearFilter;
+    chanceTexture.magFilter = THREE.LinearFilter;
+  };
+  skyImg.src = 'sky-panorama.jpg';
 }
 
 main();
