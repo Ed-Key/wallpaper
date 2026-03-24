@@ -1,0 +1,13 @@
+.superpowers/
+firebase-debug.log
+.claude/
+
+# Large experimental images
+A.png
+B.png
+C.png
+canvas-to-fill.png
+filledCanvas.png
+filledCanvas_upscayl_4x_high-fidelity-4x.png
+1280x1280.jpg
+ColoringBook_Chance.jpg
