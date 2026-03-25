@@ -8,9 +8,60 @@
     * { margin: 0; padding: 0; box-sizing: border-box; }
     html, body { width: 100%; height: 100%; overflow: hidden; background: #1a1040; }
     canvas { display: block; width: 100%; height: 100%; }
+
+    /* Debug panel — toggle with 'D' key */
+    #debug-panel {
+      display: none; position: fixed; top: 12px; right: 12px; width: 320px;
+      background: rgba(10, 10, 25, 0.92); border: 1px solid #333; border-radius: 8px;
+      padding: 14px; z-index: 1000; font: 12px/1.6 'SF Mono', 'Menlo', monospace; color: #aaa;
+      backdrop-filter: blur(8px); max-height: 90vh; overflow-y: auto;
+    }
+    #debug-panel.visible { display: block; }
+    #debug-panel h3 { color: #ff6b9d; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; margin: 12px 0 6px; }
+    #debug-panel h3:first-child { margin-top: 0; }
+    #debug-panel .row { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+    #debug-panel .row label { width: 120px; font-size: 11px; color: #888; }
+    #debug-panel .row input[type="range"] { flex: 1; accent-color: #ff6b9d; }
+    #debug-panel .row .val { width: 40px; text-align: right; color: #fff; font-size: 11px; }
+    #debug-panel .hint { font-size: 10px; color: #555; margin-top: 8px; }
   </style>
 </head>
 <body>
+
+<!-- Debug panel (press D to toggle) -->
+<div id="debug-panel">
+  <h3>Color Temperature</h3>
+  <div class="row"><label>Warm R</label><input type="range" id="d-warmR" min="90" max="115" value="96"><span class="val" id="v-warmR">0.96</span></div>
+  <div class="row"><label>Cool R</label><input type="range" id="d-coolR" min="80" max="105" value="89"><span class="val" id="v-coolR">0.89</span></div>
+  <div class="row"><label>Warm B</label><input type="range" id="d-warmB" min="75" max="105" value="87"><span class="val" id="v-warmB">0.87</span></div>
+  <div class="row"><label>Cool B</label><input type="range" id="d-coolB" min="90" max="120" value="103"><span class="val" id="v-coolB">1.03</span></div>
+
+  <h3>Glow Pulse</h3>
+  <div class="row"><label>Max Intensity</label><input type="range" id="d-glowMax" min="0" max="20" value="16"><span class="val" id="v-glowMax">0.16</span></div>
+  <div class="row"><label>Center X</label><input type="range" id="d-glowX" min="0" max="100" value="61"><span class="val" id="v-glowX">0.61</span></div>
+  <div class="row"><label>Center Y</label><input type="range" id="d-glowY" min="0" max="100" value="62"><span class="val" id="v-glowY">0.62</span></div>
+  <div class="row"><label>Spread</label><input type="range" id="d-glowSpread" min="10" max="80" value="52"><span class="val" id="v-glowSpread">5.2</span></div>
+
+  <h3>Noise Color Mod</h3>
+  <div class="row"><label>Intensity</label><input type="range" id="d-noiseAmt" min="0" max="10" value="7"><span class="val" id="v-noiseAmt">0.070</span></div>
+
+  <h3>God Rays</h3>
+  <div class="row"><label>Intensity</label><input type="range" id="d-rayInt" min="0" max="50" value="29"><span class="val" id="v-rayInt">0.29</span></div>
+  <div class="row"><label>Center X</label><input type="range" id="d-rayX" min="0" max="100" value="56"><span class="val" id="v-rayX">0.56</span></div>
+  <div class="row"><label>Center Y</label><input type="range" id="d-rayY" min="0" max="100" value="18"><span class="val" id="v-rayY">0.18</span></div>
+  <div class="row"><label>Orbit Radius X</label><input type="range" id="d-rayOrbitX" min="0" max="30" value="6"><span class="val" id="v-rayOrbitX">0.06</span></div>
+  <div class="row"><label>Orbit Radius Y</label><input type="range" id="d-rayOrbitY" min="0" max="20" value="5"><span class="val" id="v-rayOrbitY">0.05</span></div>
+
+  <h3>Vignette</h3>
+  <div class="row"><label>Min Opacity</label><input type="range" id="d-vigMin" min="0" max="30" value="6"><span class="val" id="v-vigMin">0.06</span></div>
+  <div class="row"><label>Max Opacity</label><input type="range" id="d-vigMax" min="0" max="40" value="12"><span class="val" id="v-vigMax">0.12</span></div>
+
+  <h3>Star Twinkle</h3>
+  <div class="row"><label>Speed Min</label><input type="range" id="d-twinkMin" min="1" max="30" value="5"><span class="val" id="v-twinkMin">0.5</span></div>
+  <div class="row"><label>Speed Max</label><input type="range" id="d-twinkMax" min="5" max="50" value="23"><span class="val" id="v-twinkMax">2.3</span></div>
+
+  <div class="hint">Press D to close. Values update live.</div>
+</div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script>
@@ -275,7 +326,12 @@ function main() {
         uGlowIntensity: { value: 0.0 },
         uVignetteOpacity: { value: 0.09 },
         uLightPos: { value: new THREE.Vector2(0.5, 0.25) },
-        uGodRayIntensity: { value: 0.15 },
+        uGodRayIntensity: { value: 0.29 },
+        uGlowCenter: { value: new THREE.Vector2(0.61, 0.62) },
+        uGlowSpread: { value: 5.2 },
+        uNoiseAmount: { value: 0.07 },
+        uTwinkleSpeedMin: { value: 0.5 },
+        uTwinkleSpeedRange: { value: 1.8 },
       },
       vertexShader: `
         varying vec2 vUv;
@@ -298,6 +354,11 @@ function main() {
         uniform float uVignetteOpacity;
         uniform vec2 uLightPos;
         uniform float uGodRayIntensity;
+        uniform vec2 uGlowCenter;
+        uniform float uGlowSpread;
+        uniform float uNoiseAmount;
+        uniform float uTwinkleSpeedMin;
+        uniform float uTwinkleSpeedRange;
         varying vec2 vUv;
 
         // === ASHIMA 2D SIMPLEX NOISE ===
@@ -386,7 +447,7 @@ function main() {
             vec4 sd = texture2D(uStarData, uv);
             if (sd.b > 0.5) {
               float phase = sd.r * 6.2831;
-              float speed = 0.5 + sd.g * 1.5;
+              float speed = uTwinkleSpeedMin + sd.g * uTwinkleSpeedRange;
               float wave = sin(t * speed + phase);
               float twinkle = smoothstep(-0.3, 0.3, wave);
               vec3 clean = texture2D(uSkyClean, uv).rgb;
@@ -397,17 +458,16 @@ function main() {
           // 4. Color temperature breathing (uniform from JS)
           color *= uTempTint;
 
-          // 5. Noise-based color modulation (spatially varying, ±2.5%)
+          // 5. Noise-based color modulation (spatially varying)
           float nt = t * 0.01;
           float n1 = snoise(uv * 1.5 + vec2(nt * 0.3, 0.0));
           float n2 = snoise(uv * 1.5 + vec2(0.0, nt * 0.4) + 100.0);
           float n3 = snoise(uv * 1.5 + vec2(nt * 0.35, nt * 0.2) + 200.0);
-          color *= vec3(1.0 + n1 * 0.025, 1.0 + n2 * 0.025, 1.0 + n3 * 0.025);
+          color *= vec3(1.0 + n1 * uNoiseAmount, 1.0 + n2 * uNoiseAmount, 1.0 + n3 * uNoiseAmount);
 
           // 6. Atmospheric glow pulse
-          vec2 glowCenter = vec2(0.5, 0.62);
-          float glowDist = length(uv - glowCenter);
-          float glowMask = exp(-glowDist * glowDist * 3.5);
+          float glowDist = length(uv - uGlowCenter);
+          float glowMask = exp(-glowDist * glowDist * uGlowSpread);
           color += vec3(1.0, 0.85, 0.72) * glowMask * uGlowIntensity;
 
           // 7. God rays (screen blend)
@@ -480,32 +540,93 @@ function main() {
 
         console.log('[Sky] Twinkle active!');
 
+        // Debug panel helpers
+        const dv = (id) => parseInt(document.getElementById(id).value);
+        const dp = document.getElementById('debug-panel');
+        window.addEventListener('keydown', (e) => {
+          if (e.key === 'd' || e.key === 'D') dp.classList.toggle('visible');
+        });
+        // Update display values on slider input
+        dp.querySelectorAll('input[type="range"]').forEach(input => {
+          input.addEventListener('input', () => {
+            const id = input.id.replace('d-', 'v-');
+            const el = document.getElementById(id);
+            if (!el) return;
+            // Format based on which slider
+            if (input.id.includes('warmR') || input.id.includes('coolR') || input.id.includes('warmB') || input.id.includes('coolB'))
+              el.textContent = (parseInt(input.value) / 100).toFixed(2);
+            else if (input.id.includes('glowMax'))
+              el.textContent = (parseInt(input.value) / 100).toFixed(2);
+            else if (input.id.includes('glowX') || input.id.includes('glowY'))
+              el.textContent = (parseInt(input.value) / 100).toFixed(2);
+            else if (input.id.includes('glowSpread'))
+              el.textContent = (parseInt(input.value) / 10).toFixed(1);
+            else if (input.id.includes('noiseAmt'))
+              el.textContent = (parseInt(input.value) / 100).toFixed(3);
+            else if (input.id.includes('rayInt'))
+              el.textContent = (parseInt(input.value) / 100).toFixed(2);
+            else if (input.id.includes('rayX') || input.id.includes('rayY'))
+              el.textContent = (parseInt(input.value) / 100).toFixed(2);
+            else if (input.id.includes('rayOrbit'))
+              el.textContent = (parseInt(input.value) / 100).toFixed(2);
+            else if (input.id.includes('vigMin') || input.id.includes('vigMax'))
+              el.textContent = (parseInt(input.value) / 100).toFixed(2);
+            else if (input.id.includes('twinkMin'))
+              el.textContent = (parseInt(input.value) / 10).toFixed(1);
+            else if (input.id.includes('twinkMax'))
+              el.textContent = (parseInt(input.value) / 10).toFixed(1);
+          });
+        });
+
         // Animation loop — timing designed for 60-second seamless loop
         function animate(timestamp) {
           requestAnimationFrame(animate);
-          const t = timestamp * 0.001; // seconds
+          const t = timestamp * 0.001;
           skyMat.uniforms.uTime.value = t;
 
+          // Read debug values (cheap — just parseInt on cached DOM elements)
+          const warmR = dv('d-warmR') / 100;
+          const coolR = dv('d-coolR') / 100;
+          const warmB = dv('d-warmB') / 100;
+          const coolB = dv('d-coolB') / 100;
+          const glowMax = dv('d-glowMax') / 100;
+          const rayInt = dv('d-rayInt') / 100;
+          const rayCX = dv('d-rayX') / 100;
+          const rayCY = dv('d-rayY') / 100;
+          const rayOrbX = dv('d-rayOrbitX') / 100;
+          const rayOrbY = dv('d-rayOrbitY') / 100;
+          const vigMin = dv('d-vigMin') / 100;
+          const vigMax = dv('d-vigMax') / 100;
+
           // Color temperature breathing (1 full cycle in 60s)
-          const tempOsc = Math.sin(t * 0.1047) * 0.5 + 0.5; // 2π/60 ≈ 0.1047
+          const tempOsc = Math.sin(t * 0.1047) * 0.5 + 0.5;
           const tint = skyMat.uniforms.uTempTint.value;
-          tint.x = 1.05 - tempOsc * 0.13;  // 1.05 → 0.92
+          tint.x = warmR + tempOsc * (coolR - warmR);
           tint.y = 0.95;
-          tint.z = 0.88 + tempOsc * 0.18;  // 0.88 → 1.06
+          tint.z = warmB + tempOsc * (coolB - warmB);
 
           // Atmospheric glow pulse (2 full cycles in 60s)
-          const glowOsc = Math.sin(t * 0.2094) * 0.5 + 0.5; // 2π/30 ≈ 0.2094
-          skyMat.uniforms.uGlowIntensity.value = glowOsc * 0.04;
+          const glowOsc = Math.sin(t * 0.2094) * 0.5 + 0.5;
+          skyMat.uniforms.uGlowIntensity.value = glowOsc * glowMax;
 
           // Breathing vignette (3 full cycles in 60s)
-          const vigOsc = Math.sin(t * 0.3142) * 0.5 + 0.5; // 2π/20 ≈ 0.3142
-          skyMat.uniforms.uVignetteOpacity.value = 0.06 + vigOsc * 0.06;
+          const vigOsc = Math.sin(t * 0.3142) * 0.5 + 0.5;
+          skyMat.uniforms.uVignetteOpacity.value = vigMin + vigOsc * (vigMax - vigMin);
 
-          // God ray light position — 1 full elliptical orbit in 60s
-          const orbitT = t * 0.1047; // 2π/60
+          // God ray light — orbits behind Chance's head
+          const orbitT = t * 0.1047; // 1 orbit in 60s
           const lp = skyMat.uniforms.uLightPos.value;
-          lp.x = 0.5 + Math.cos(orbitT) * 0.15;
-          lp.y = 0.25 + Math.sin(orbitT) * 0.08;
+          lp.x = rayCX + Math.cos(orbitT) * rayOrbX;
+          lp.y = rayCY + Math.sin(orbitT) * rayOrbY;
+          skyMat.uniforms.uGodRayIntensity.value = rayInt;
+
+          // Glow center + spread from debug panel
+          skyMat.uniforms.uGlowCenter.value.x = dv('d-glowX') / 100;
+          skyMat.uniforms.uGlowCenter.value.y = dv('d-glowY') / 100;
+          skyMat.uniforms.uGlowSpread.value = dv('d-glowSpread') / 10;
+          skyMat.uniforms.uNoiseAmount.value = dv('d-noiseAmt') / 100;
+          skyMat.uniforms.uTwinkleSpeedMin.value = dv('d-twinkMin') / 10;
+          skyMat.uniforms.uTwinkleSpeedRange.value = (dv('d-twinkMax') - dv('d-twinkMin')) / 10;
 
           renderer.render(scene, camera);
         }
