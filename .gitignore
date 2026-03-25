@@ -14,6 +14,7 @@ ColoringBook_Chance.jpg
 
 # Video recordings (too large for git)
 *.mp4
+!sky-loop.mp4
 *.mov
 
 # Capture tooling
