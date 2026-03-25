@@ -265,11 +265,17 @@ function main() {
       uniforms: {
         uSky: { value: skyTexture },
         uSkyClean: { value: skyTexture },
-        uStarData: { value: null },        // R=phase, G=speed, B=starness
+        uStarData: { value: null },
         uTime: { value: 0.0 },
         uScreenAspect: { value: screenAspect },
         uImageAspect: { value: skyAspect },
         uTwinkleActive: { value: 0.0 },
+        // Living sky uniforms (computed in JS animate loop)
+        uTempTint: { value: new THREE.Vector3(1, 1, 1) },
+        uGlowIntensity: { value: 0.0 },
+        uVignetteOpacity: { value: 0.09 },
+        uLightPos: { value: new THREE.Vector2(0.5, 0.25) },
+        uGodRayIntensity: { value: 0.15 },
       },
       vertexShader: `
         varying vec2 vUv;
@@ -279,6 +285,7 @@ function main() {
         }
       `,
       fragmentShader: `
+        // === UNIFORMS ===
         uniform sampler2D uSky;
         uniform sampler2D uSkyClean;
         uniform sampler2D uStarData;
@@ -286,10 +293,82 @@ function main() {
         uniform float uScreenAspect;
         uniform float uImageAspect;
         uniform float uTwinkleActive;
+        uniform vec3 uTempTint;
+        uniform float uGlowIntensity;
+        uniform float uVignetteOpacity;
+        uniform vec2 uLightPos;
+        uniform float uGodRayIntensity;
         varying vec2 vUv;
 
+        // === ASHIMA 2D SIMPLEX NOISE ===
+        vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+        vec2 mod289(vec2 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+        vec3 permute(vec3 x) { return mod289(((x * 34.0) + 1.0) * x); }
+
+        float snoise(vec2 v) {
+          const vec4 C = vec4(0.211324865405187, 0.366025403784439,
+                             -0.577350269189626, 0.024390243902439);
+          vec2 i  = floor(v + dot(v, C.yy));
+          vec2 x0 = v - i + dot(i, C.xx);
+          vec2 i1 = (x0.x > x0.y) ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+          vec4 x12 = x0.xyxy + C.xxzz;
+          x12.xy -= i1;
+          i = mod289(i);
+          vec3 p = permute(permute(i.y + vec3(0.0, i1.y, 1.0)) + i.x + vec3(0.0, i1.x, 1.0));
+          vec3 m = max(0.5 - vec3(dot(x0,x0), dot(x12.xy,x12.xy), dot(x12.zw,x12.zw)), 0.0);
+          m = m * m; m = m * m;
+          vec3 x = 2.0 * fract(p * C.www) - 1.0;
+          vec3 h = abs(x) - 0.5;
+          vec3 ox = floor(x + 0.5);
+          vec3 a0 = x - ox;
+          m *= 1.79284291400159 - 0.85373472095314 * (a0*a0 + h*h);
+          vec3 g;
+          g.x = a0.x * x0.x + h.x * x0.y;
+          g.yz = a0.yz * x12.xz + h.yz * x12.yw;
+          return 130.0 * dot(m, g);
+        }
+
+        // === GOD RAYS ===
+        vec3 computeGodRays(vec2 uv, vec2 lightPos) {
+          float t = mod(uTime, 10000.0);
+          vec2 delta = uv - lightPos;
+          float dist = length(delta);
+          vec2 rayDir = delta / max(dist, 0.001);
+
+          // Noise mask (once per pixel, not per sample)
+          float angle = atan(delta.y, delta.x);
+          float noiseMask = snoise(vec2(angle * 5.0 + t * 0.008, 1.5));
+          noiseMask = smoothstep(0.2, 0.8, noiseMask * 0.5 + 0.5);
+
+          // Radial march toward light (40 samples)
+          float rayAccum = 0.0;
+          vec2 sampleUV = uv;
+          float stepLen = 0.3 / 40.0;
+
+          for (int i = 0; i < 40; i++) {
+            sampleUV -= rayDir * stepLen;
+            vec2 clamped = clamp(sampleUV, 0.001, 0.999);
+            vec3 samp = texture2D(uSky, clamped).rgb;
+            float lum = dot(samp, vec3(0.2126, 0.7152, 0.0722));
+            // Bright areas pass light, dark areas block
+            float occlusion = smoothstep(0.42, 0.65, lum);
+            rayAccum += occlusion;
+          }
+          rayAccum /= 40.0;
+
+          // Distance falloff
+          float falloff = 1.0 - smoothstep(0.0, 0.85, dist);
+          falloff *= falloff;
+
+          vec3 rayColor = vec3(1.0, 0.94, 0.85);
+          return rayColor * rayAccum * noiseMask * falloff * uGodRayIntensity;
+        }
+
+        // === MAIN ===
         void main() {
-          // Cover mode
+          float t = mod(uTime, 10000.0);
+
+          // 1. Cover mode UV
           vec2 uv = vUv;
           if (uScreenAspect > uImageAspect) {
             float scale = uImageAspect / uScreenAspect;
@@ -299,33 +378,50 @@ function main() {
             uv.x = uv.x * scale + (1.0 - scale) * 0.5;
           }
 
-          vec4 original = texture2D(uSky, uv);
+          // 2. Sample original sky
+          vec3 color = texture2D(uSky, uv).rgb;
 
-          if (uTwinkleActive < 0.5) {
-            gl_FragColor = original;
-            return;
+          // 3. Star twinkle FIRST (before atmospheric effects)
+          if (uTwinkleActive > 0.5) {
+            vec4 sd = texture2D(uStarData, uv);
+            if (sd.b > 0.5) {
+              float phase = sd.r * 6.2831;
+              float speed = 0.5 + sd.g * 1.5;
+              float wave = sin(t * speed + phase);
+              float twinkle = smoothstep(-0.3, 0.3, wave);
+              vec3 clean = texture2D(uSkyClean, uv).rgb;
+              color = mix(clean, color, twinkle);
+            }
           }
 
-          // Read per-star data (phase, speed, starness)
-          vec4 sd = texture2D(uStarData, uv);
-          float starness = sd.b;   // 0.0 or 1.0
+          // 4. Color temperature breathing (uniform from JS)
+          color *= uTempTint;
 
-          // Not a star — show original, skip the rest
-          if (starness < 0.5) {
-            gl_FragColor = original;
-            return;
-          }
+          // 5. Noise-based color modulation (spatially varying, ±2.5%)
+          float nt = t * 0.01;
+          float n1 = snoise(uv * 1.5 + vec2(nt * 0.3, 0.0));
+          float n2 = snoise(uv * 1.5 + vec2(0.0, nt * 0.4) + 100.0);
+          float n3 = snoise(uv * 1.5 + vec2(nt * 0.35, nt * 0.2) + 200.0);
+          color *= vec3(1.0 + n1 * 0.025, 1.0 + n2 * 0.025, 1.0 + n3 * 0.025);
 
-          // Star pixel — phase and speed are baked per-blob
-          // Every pixel in the same star reads the same phase/speed
-          float phase = sd.r * 6.2831;            // 0-1 → 0-2π
-          float speed = 0.5 + sd.g * 1.5;         // 0-1 → 0.5-2.0 rad/s
+          // 6. Atmospheric glow pulse
+          vec2 glowCenter = vec2(0.5, 0.62);
+          float glowDist = length(uv - glowCenter);
+          float glowMask = exp(-glowDist * glowDist * 3.5);
+          color += vec3(1.0, 0.85, 0.72) * glowMask * uGlowIntensity;
 
-          float wave = sin(uTime * speed + phase);
-          float twinkle = smoothstep(-0.3, 0.3, wave);
+          // 7. God rays (screen blend)
+          vec3 rays = computeGodRays(uv, uLightPos);
+          color = color + rays - color * rays;
 
-          vec4 clean = texture2D(uSkyClean, uv);
-          gl_FragColor = mix(clean, original, twinkle);
+          // 8. Breathing vignette
+          vec2 vigUv = vUv - 0.5;
+          float vigDist = length(vigUv);
+          float vig = smoothstep(0.6, 1.1, vigDist);
+          vec3 vigColor = vec3(0.15, 0.08, 0.18);
+          color = mix(color, vigColor, vig * uVignetteOpacity);
+
+          gl_FragColor = vec4(color, 1.0);
         }
       `,
       depthWrite: false,
@@ -384,10 +480,33 @@ function main() {
 
         console.log('[Sky] Twinkle active!');
 
-        // Animation loop
+        // Animation loop — timing designed for 60-second seamless loop
         function animate(timestamp) {
           requestAnimationFrame(animate);
-          skyMat.uniforms.uTime.value = timestamp * 0.001;
+          const t = timestamp * 0.001; // seconds
+          skyMat.uniforms.uTime.value = t;
+
+          // Color temperature breathing (1 full cycle in 60s)
+          const tempOsc = Math.sin(t * 0.1047) * 0.5 + 0.5; // 2π/60 ≈ 0.1047
+          const tint = skyMat.uniforms.uTempTint.value;
+          tint.x = 1.05 - tempOsc * 0.13;  // 1.05 → 0.92
+          tint.y = 0.95;
+          tint.z = 0.88 + tempOsc * 0.18;  // 0.88 → 1.06
+
+          // Atmospheric glow pulse (2 full cycles in 60s)
+          const glowOsc = Math.sin(t * 0.2094) * 0.5 + 0.5; // 2π/30 ≈ 0.2094
+          skyMat.uniforms.uGlowIntensity.value = glowOsc * 0.04;
+
+          // Breathing vignette (3 full cycles in 60s)
+          const vigOsc = Math.sin(t * 0.3142) * 0.5 + 0.5; // 2π/20 ≈ 0.3142
+          skyMat.uniforms.uVignetteOpacity.value = 0.06 + vigOsc * 0.06;
+
+          // God ray light position — 1 full elliptical orbit in 60s
+          const orbitT = t * 0.1047; // 2π/60
+          const lp = skyMat.uniforms.uLightPos.value;
+          lp.x = 0.5 + Math.cos(orbitT) * 0.15;
+          lp.y = 0.25 + Math.sin(orbitT) * 0.08;
+
           renderer.render(scene, camera);
         }
         requestAnimationFrame(animate);
