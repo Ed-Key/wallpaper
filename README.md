@@ -45,3 +45,10 @@ node capture.mjs --full       # renders 60s at native resolution
 - Three.js r128 (CDN)
 - GLSL shaders for sky gradient, cloud morph, star twinkle, and god rays
 - Puppeteer + ffmpeg for offline video capture
+
+## Video Preview of Coloring Book Album for background
+
+https://github.com/user-attachments/assets/63b2af54-b792-43e0-8cfe-df6b16a6f432
+
+
+  
