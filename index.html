@@ -30,6 +30,9 @@
 
 <!-- Debug panel (press D to toggle) -->
 <div id="debug-panel">
+  <h3>Vibrancy</h3>
+  <div class="row"><label>Saturation</label><input type="range" id="d-vibrance" min="50" max="180" value="117"><span class="val" id="v-vibrance">1.17</span></div>
+
   <h3>Color Temperature</h3>
   <div class="row"><label>Warm R</label><input type="range" id="d-warmR" min="90" max="115" value="96"><span class="val" id="v-warmR">0.96</span></div>
   <div class="row"><label>Cool R</label><input type="range" id="d-coolR" min="80" max="105" value="89"><span class="val" id="v-coolR">0.89</span></div>
@@ -55,6 +58,14 @@
   <h3>Vignette</h3>
   <div class="row"><label>Min Opacity</label><input type="range" id="d-vigMin" min="0" max="30" value="6"><span class="val" id="v-vigMin">0.06</span></div>
   <div class="row"><label>Max Opacity</label><input type="range" id="d-vigMax" min="0" max="40" value="12"><span class="val" id="v-vigMax">0.12</span></div>
+
+  <h3>Cloud Morph</h3>
+  <div class="row"><label>Amplitude</label><input type="range" id="d-morphAmp" min="0" max="30" value="16"><span class="val" id="v-morphAmp">0.016</span></div>
+  <div class="row"><label>Speed</label><input type="range" id="d-morphSpd" min="1" max="300" value="59"><span class="val" id="v-morphSpd">0.059</span></div>
+  <div class="row"><label>Scale</label><input type="range" id="d-morphScl" min="10" max="80" value="30"><span class="val" id="v-morphScl">3.0</span></div>
+
+  <h3>Shooting Stars</h3>
+  <div class="row"><label>Brightness</label><input type="range" id="d-ssOpacity" min="0" max="100" value="70"><span class="val" id="v-ssOpacity">0.70</span></div>
 
   <h3>Star Twinkle</h3>
   <div class="row"><label>Speed Min</label><input type="range" id="d-twinkMin" min="1" max="30" value="5"><span class="val" id="v-twinkMin">0.5</span></div>
@@ -332,6 +343,10 @@ function main() {
         uNoiseAmount: { value: 0.07 },
         uTwinkleSpeedMin: { value: 0.5 },
         uTwinkleSpeedRange: { value: 1.8 },
+        uMorphAmp: { value: 0.016 },
+        uMorphSpeed: { value: 0.059 },
+        uMorphScale: { value: 3.0 },
+        uVibrance: { value: 1.17 },
       },
       vertexShader: `
         varying vec2 vUv;
@@ -359,6 +374,10 @@ function main() {
         uniform float uNoiseAmount;
         uniform float uTwinkleSpeedMin;
         uniform float uTwinkleSpeedRange;
+        uniform float uMorphAmp;
+        uniform float uMorphSpeed;
+        uniform float uMorphScale;
+        uniform float uVibrance;
         varying vec2 vUv;
 
         // === ASHIMA 2D SIMPLEX NOISE ===
@@ -439,24 +458,40 @@ function main() {
             uv.x = uv.x * scale + (1.0 - scale) * 0.5;
           }
 
-          // 2. Sample original sky
-          vec3 color = texture2D(uSky, uv).rgb;
+          // 2. Cloud morph (UV distortion via noise)
+          vec2 morphUV = uv; // save original for star data lookup
+          if (uMorphAmp > 0.0) {
+            float mt = t * uMorphSpeed;
+            float dx = snoise(uv * uMorphScale + vec2(mt, 0.0));
+            float dy = snoise(uv * uMorphScale + vec2(0.0, mt) + 50.0);
+            // Edge fade: reduce distortion near image edges to prevent clamping artifacts
+            float edgeFade = smoothstep(0.0, 0.05, uv.x) * smoothstep(1.0, 0.95, uv.x)
+                           * smoothstep(0.0, 0.05, uv.y) * smoothstep(1.0, 0.95, uv.y);
+            uv += vec2(dx, dy) * uMorphAmp * edgeFade;
+          }
 
-          // 3. Star twinkle FIRST (before atmospheric effects)
+          // 3. Sample clean sky at MORPHED UV (star-free sky morphs freely)
+          vec3 color = texture2D(uSkyClean, uv).rgb;
+
+          // 4. Star twinkle — stars composited from ORIGINAL UV (pinned in place)
           if (uTwinkleActive > 0.5) {
-            vec4 sd = texture2D(uStarData, uv);
+            vec4 sd = texture2D(uStarData, morphUV);
             if (sd.b > 0.5) {
               float phase = sd.r * 6.2831;
               float speed = uTwinkleSpeedMin + sd.g * uTwinkleSpeedRange;
               float wave = sin(t * speed + phase);
               float twinkle = smoothstep(-0.3, 0.3, wave);
-              vec3 clean = texture2D(uSkyClean, uv).rgb;
-              color = mix(clean, color, twinkle);
+              vec3 star = texture2D(uSky, morphUV).rgb; // star from original position
+              color = mix(color, star, twinkle);
             }
           }
 
           // 4. Color temperature breathing (uniform from JS)
           color *= uTempTint;
+
+          // 4b. Vibrancy (saturation adjustment)
+          float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+          color = mix(vec3(luma), color, uVibrance);
 
           // 5. Noise-based color modulation (spatially varying)
           float nt = t * 0.01;
@@ -509,6 +544,52 @@ function main() {
       chanceMesh.position.set(0, -1.0 + chanceHeight * 0.5, 0);
       chanceMesh.renderOrder = 1;
       scene.add(chanceMesh);
+
+      // --- Shooting star mesh ---
+      const SHOOTING_STARS = [
+        { startTime: 8,  startX: -0.8, startY: 0.2,  endX: -0.1, endY: 0.35 },
+        { startTime: 28, startX: 0.1,  startY: 0.4,  endX: 0.85, endY: 0.55 },
+        { startTime: 48, startX: -0.5, startY: 0.5,  endX: 0.25, endY: 0.65 },
+      ];
+      const ssGeo = new THREE.PlaneGeometry(0.3, 0.008);
+      const ssMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uOpacity: { value: 0.0 },
+          uTrailFade: { value: 0.0 },
+        },
+        vertexShader: `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform float uOpacity;
+          uniform float uTrailFade;
+          varying vec2 vUv;
+          void main() {
+            // Taper: bright at right (head), fading left (tail)
+            float head = smoothstep(0.0, 1.0, vUv.x);
+            // Soft glow across width
+            float width = 1.0 - abs(vUv.y - 0.5) * 2.0;
+            width = pow(max(width, 0.0), 0.5);
+            // Trail dissolve during linger phase
+            float trail = smoothstep(uTrailFade, uTrailFade + 0.3, vUv.x);
+            // Combine
+            float alpha = head * width * trail * uOpacity;
+            vec3 color = vec3(1.0, 0.96, 0.90);
+            gl_FragColor = vec4(color * alpha, alpha);
+          }
+        `,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: false,
+      });
+      const ssMesh = new THREE.Mesh(ssGeo, ssMat);
+      ssMesh.renderOrder = 0.5;
+      scene.add(ssMesh);
 
       // Render static frame immediately
       renderer.render(scene, camera);
@@ -575,6 +656,16 @@ function main() {
               el.textContent = (parseInt(input.value) / 10).toFixed(1);
             else if (input.id.includes('twinkMax'))
               el.textContent = (parseInt(input.value) / 10).toFixed(1);
+            else if (input.id.includes('ssOpacity'))
+              el.textContent = (parseInt(input.value) / 100).toFixed(2);
+            else if (input.id.includes('vibrance'))
+              el.textContent = (parseInt(input.value) / 100).toFixed(2);
+            else if (input.id.includes('morphAmp'))
+              el.textContent = (parseInt(input.value) / 1000).toFixed(3);
+            else if (input.id.includes('morphSpd'))
+              el.textContent = (parseInt(input.value) / 1000).toFixed(3);
+            else if (input.id.includes('morphScl'))
+              el.textContent = (parseInt(input.value) / 10).toFixed(1);
           });
         });
 
@@ -627,6 +718,63 @@ function main() {
           skyMat.uniforms.uNoiseAmount.value = dv('d-noiseAmt') / 100;
           skyMat.uniforms.uTwinkleSpeedMin.value = dv('d-twinkMin') / 10;
           skyMat.uniforms.uTwinkleSpeedRange.value = (dv('d-twinkMax') - dv('d-twinkMin')) / 10;
+
+          // Vibrancy
+          skyMat.uniforms.uVibrance.value = dv('d-vibrance') / 100;
+
+          // Cloud morph
+          skyMat.uniforms.uMorphAmp.value = dv('d-morphAmp') / 1000;
+          skyMat.uniforms.uMorphSpeed.value = dv('d-morphSpd') / 1000;
+          skyMat.uniforms.uMorphScale.value = dv('d-morphScl') / 10;
+
+          // Shooting stars
+          const loopT = t % 60;
+          const ssMaxOpacity = dv('d-ssOpacity') / 100;
+          let ssActive = false;
+
+          for (const ss of SHOOTING_STARS) {
+            const elapsed = loopT - ss.startTime;
+            if (elapsed < 0 || elapsed > 3.0) continue;
+
+            ssActive = true;
+            const travelDur = 1.5;
+            const angle = Math.atan2(ss.endY - ss.startY, ss.endX - ss.startX);
+
+            if (elapsed < travelDur) {
+              // Phase 1: Head traveling
+              const progress = elapsed / travelDur;
+              const fadeIn = Math.min(1.0, elapsed / 0.3);
+              const headX = ss.startX + (ss.endX - ss.startX) * progress;
+              const headY = ss.startY + (ss.endY - ss.startY) * progress;
+              const cx = (ss.startX + headX) / 2;
+              const cy = (ss.startY + headY) / 2;
+              const dx = headX - ss.startX;
+              const dy = headY - ss.startY;
+              const len = Math.sqrt(dx * dx + dy * dy);
+
+              ssMesh.scale.set(Math.max(0.01, len / 0.3), 1, 1);
+              ssMesh.position.set(cx, cy, 0);
+              ssMesh.rotation.z = angle;
+              ssMat.uniforms.uOpacity.value = fadeIn * ssMaxOpacity;
+              ssMat.uniforms.uTrailFade.value = 0.0;
+            } else {
+              // Phase 2: Trail lingering
+              const lingerProgress = (elapsed - travelDur) / 1.5;
+              const cx = (ss.startX + ss.endX) / 2;
+              const cy = (ss.startY + ss.endY) / 2;
+              const dx = ss.endX - ss.startX;
+              const dy = ss.endY - ss.startY;
+              const fullLen = Math.sqrt(dx * dx + dy * dy);
+
+              ssMesh.scale.set(fullLen / 0.3, 1, 1);
+              ssMesh.position.set(cx, cy, 0);
+              ssMesh.rotation.z = angle;
+              ssMat.uniforms.uOpacity.value = ssMaxOpacity * (1.0 - lingerProgress);
+              ssMat.uniforms.uTrailFade.value = lingerProgress;
+            }
+            break;
+          }
+          if (!ssActive) ssMat.uniforms.uOpacity.value = 0.0;
 
           renderer.render(scene, camera);
         }
