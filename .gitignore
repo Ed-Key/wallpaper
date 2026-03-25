@@ -11,3 +11,12 @@ filledCanvas.png
 filledCanvas_upscayl_4x_high-fidelity-4x.png
 1280x1280.jpg
 ColoringBook_Chance.jpg
+
+# Video recordings (too large for git)
+*.mp4
+*.mov
+
+# Capture tooling
+node_modules/
+package-lock.json
+capture-frames/

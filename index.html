@@ -343,8 +343,8 @@ function main() {
         uNoiseAmount: { value: 0.07 },
         uTwinkleSpeedMin: { value: 0.5 },
         uTwinkleSpeedRange: { value: 1.8 },
-        uMorphAmp: { value: 0.016 },
-        uMorphSpeed: { value: 0.059 },
+        uMorphAmp: { value: 0.017 },
+        uMorphSpeed: { value: 0.052 },
         uMorphScale: { value: 3.0 },
         uVibrance: { value: 1.17 },
       },
@@ -779,6 +779,7 @@ function main() {
           renderer.render(scene, camera);
         }
         requestAnimationFrame(animate);
+        window.skyReady = true;
       }, 50);
 
       // Resize
